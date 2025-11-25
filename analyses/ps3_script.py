@@ -20,6 +20,7 @@ from ps3.evaluation import evaluate_predictions
 # %%
 # load data
 df = load_transform()
+df.head()
 
 # %%
 # Train benchmark tweedie model. This is entirely based on the glum tutorial.
@@ -244,6 +245,7 @@ print(
         np.sum(df["Exposure"].values[test] * df_test["pp_t_lgbm"]),
     )
 )
+
 # %%
 # Let's compare the sorting of the pure premium predictions
 
@@ -302,13 +304,13 @@ plt.plot()
 #PS4 Ex1
 b_malus_stats = df.groupby('BonusMalus').apply(
     lambda x: x['ClaimNb'].sum() / x['Exposure'].sum()
-).reset_index(name='Frequency')
+).reset_index(name='Average Claim Rate')
 
 # Plot
 plt.figure(figsize=(10, 5))
-plt.plot(b_malus_stats['BonusMalus'], b_malus_stats['Frequency'], marker='o')
-plt.title("Empirical Frequency by BonusMalus")
-plt.xlabel("BonusMalus Score")
+plt.plot(b_malus_stats['BonusMalus'], b_malus_stats['Average Claim Rate'], marker='o')
+plt.title("Empirical Average Claim Rate by BonusMalus")
+plt.xlabel("Average Claim Rate")
 plt.ylabel("Frequency")
 plt.grid(True, alpha=0.3)
 plt.show()
@@ -337,15 +339,13 @@ cv_constrained = GridSearchCV(
     estimator=pipeline_constrained,
     param_grid=param_grid,
     cv=3,
-    scoring='neg_mean_tweedie_deviance',
     n_jobs=-1
 )
 
 print("Training Constrained LGBM Pipeline with GridSearch...")
-cv_constrained.fit(df_train[predictors], y_train_t, sample_weight=w_train_t)
+cv_constrained.fit(df_train[predictors], y_train_t, model__sample_weight=w_train_t)
 
-
-# 5. Predict using the "Best Estimator"
+# Predict using the "Best Estimator"
 df_test["pp_t_lgbm_constrained"] = cv_constrained.best_estimator_.predict(df_test[predictors])
 df_train["pp_t_lgbm_constrained"] = cv_constrained.best_estimator_.predict(df_train[predictors])
 
@@ -422,10 +422,15 @@ explainer_constrained = dx.Explainer(
     verbose=False
 )
 
-print("Creating Unconstrained Explainer...")
+pipe_unconstrained = Pipeline([
+    ('preprocessor', glm_categorizer),
+    ('model', cv.best_estimator_)
+])
+
+print("Creating Unconstrained Explainer")
 explainer_unconstrained = dx.Explainer(
-    cv.best_estimator_,              # The unconstrained pipeline (from earlier step)
-    df_train[predictors],
+    pipe_unconstrained,              
+    df_train[predictors],           
     y_train_t,
     label="Unconstrained LGBM",
     verbose=False
@@ -443,20 +448,23 @@ pdp_constrained.plot(pdp_unconstrained, variables=["BonusMalus"])
 pdp_constrained.plot(pdp_unconstrained)
 
 # %%
-observation = df_test.iloc[[0]]
+# PS4 Ex5
+observation = df_test.iloc[[0]][predictors]
+#Taking only a subset, because it was taking too long for the whole dataset
+background_data = df_train[predictors].sample(n=2000, random_state=42)
 
 explainer_lgbm = dx.Explainer(
     cv_constrained.best_estimator_, 
-    df_train[predictors], 
-    y_train_t,
+    background_data, 
+    y_train_t.loc[background_data.index],
     label="Constrained LGBM",
     verbose=False
 )
 
 explainer_glm = dx.Explainer(
     model_pipeline, 
-    df_train[predictors], 
-    y_train_t,
+    background_data, 
+    y_train_t.loc[background_data.index],
     label="GLM",
     verbose=False
 )
@@ -467,3 +475,5 @@ shap_glm = explainer_glm.predict_parts(observation, type="shap", B=25)
 
 # Plot Comparison
 shap_lgbm.plot(shap_glm)
+
+# %%

@@ -15,8 +15,11 @@ dependencies:
   - numpy<2.0
   - dask-ml
   - ydata-profiling
+  - huggingface_hub   
+  - fsspec            
   # interactive
   - ipykernel
+  - nbformat
   # plots
   - matplotlib
   # ml
