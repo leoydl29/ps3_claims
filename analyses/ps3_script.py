@@ -2,6 +2,9 @@
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import lightgbm as lgb
+import dalex as dx
+
 from dask_ml.preprocessing import Categorizer
 from glum import GeneralizedLinearRegressor, TweedieDistribution
 from lightgbm import LGBMRegressor
@@ -12,6 +15,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, SplineTransformer, StandardScaler
 
 from ps3.data import create_sample_split, load_transform
+from ps3.evaluation import evaluate_predictions
 
 # %%
 # load data
@@ -292,3 +296,174 @@ ax.legend(loc="upper left")
 plt.plot()
 
 # %%
+################### After this comment is where Problem Set 4 Starts ########################
+
+# %%
+#PS4 Ex1
+b_malus_stats = df.groupby('BonusMalus').apply(
+    lambda x: x['ClaimNb'].sum() / x['Exposure'].sum()
+).reset_index(name='Frequency')
+
+# Plot
+plt.figure(figsize=(10, 5))
+plt.plot(b_malus_stats['BonusMalus'], b_malus_stats['Frequency'], marker='o')
+plt.title("Empirical Frequency by BonusMalus")
+plt.xlabel("BonusMalus Score")
+plt.ylabel("Frequency")
+plt.grid(True, alpha=0.3)
+plt.show()
+
+# We need the monotonicity constraint to ensure that more risk drivers do not need to pay a lower insurance premium. 
+
+monotone_constraints = [1 if col == "BonusMalus" else 0 for col in predictors]
+
+pipeline_constrained = Pipeline([
+    ('categorizer', Categorizer(columns=categoricals)), 
+    ('model', LGBMRegressor(
+        objective='tweedie',
+        tweedie_variance_power=1.5,
+        monotone_constraints=monotone_constraints, # <--- Constraint applied here
+        random_state=42,
+        n_jobs=-1
+    ))
+])
+
+param_grid = {
+    'model__learning_rate': [0.05, 0.1, 0.2],
+    'model__n_estimators': [100, 200]
+}
+
+cv_constrained = GridSearchCV(
+    estimator=pipeline_constrained,
+    param_grid=param_grid,
+    cv=3,
+    scoring='neg_mean_tweedie_deviance',
+    n_jobs=-1
+)
+
+print("Training Constrained LGBM Pipeline with GridSearch...")
+cv_constrained.fit(df_train[predictors], y_train_t, sample_weight=w_train_t)
+
+
+# 5. Predict using the "Best Estimator"
+df_test["pp_t_lgbm_constrained"] = cv_constrained.best_estimator_.predict(df_test[predictors])
+df_train["pp_t_lgbm_constrained"] = cv_constrained.best_estimator_.predict(df_train[predictors])
+
+
+# --- Performance Check ---
+print("Best Params found:", cv_constrained.best_params_)
+
+print(
+    "testing loss constrained_lgbm:  {}".format(
+        TweedieDist.deviance(y_test_t, df_test["pp_t_lgbm_constrained"], sample_weight=w_test_t)
+        / np.sum(w_test_t)
+    )
+)
+
+# %%
+#PS4 Ex2
+
+#Take the Parameters from the best CV estimator
+best_pipeline = cv_constrained.best_estimator_
+categorizer = best_pipeline.named_steps['categorizer']
+best_lgbm_model = best_pipeline.named_steps['model']
+
+# Transform the Data Manually
+X_train_transformed = categorizer.transform(df_train[predictors])
+X_test_transformed = categorizer.transform(df_test[predictors])
+
+# Fit the Model 
+best_lgbm_model.fit(
+    X_train_transformed, y_train_t,
+    sample_weight=w_train_t,
+    eval_set=[(X_train_transformed, y_train_t), (X_test_transformed, y_test_t)],
+    eval_names=['Train', 'Test'],
+    eval_metric='tweedie',  # We want to watch the Tweedie deviance go down
+    # verbose=False # Keep it False if you don't want 200 lines of print output
+)
+
+# Plot the Learning Curve 
+print("Plotting learning curve...")
+ax = lgb.plot_metric(best_lgbm_model, metric='tweedie', figsize=(10, 6))
+plt.title("Learning Curve (Tweedie Deviance)")
+plt.show()
+
+# %%
+#PS4 Ex3
+# Evaluate Unconstrained LGBM
+res_unconstrained = evaluate_predictions(
+    y_true=df_test["PurePremium"],
+    y_pred=df_test["pp_t_lgbm"],
+    exposure=df_test["Exposure"],
+    model_name="LGBM Unconstrained"
+)
+
+# Evaluate Constrained LGBM
+res_constrained = evaluate_predictions(
+    y_true=df_test["PurePremium"],
+    y_pred=df_test["pp_t_lgbm_constrained"],
+    exposure=df_test["Exposure"],
+    model_name="LGBM Constrained"
+)
+
+# Concatenate and Print
+comparison_df = pd.concat([res_unconstrained, res_constrained], axis=1)
+print(comparison_df)
+
+# %%
+#PS4 Ex4
+
+print("Creating Constrained Explainer...")
+explainer_constrained = dx.Explainer(
+    cv_constrained.best_estimator_,  # The constrained pipeline
+    df_train[predictors],            # The data (X)
+    y_train_t,                       # The true targets (y)
+    label="Constrained LGBM",        # Label for the plot legend
+    verbose=False
+)
+
+print("Creating Unconstrained Explainer...")
+explainer_unconstrained = dx.Explainer(
+    cv.best_estimator_,              # The unconstrained pipeline (from earlier step)
+    df_train[predictors],
+    y_train_t,
+    label="Unconstrained LGBM",
+    verbose=False
+)
+
+# Compute the Marginal Effects (Model Profiles)
+print("Calculating Profiles")
+pdp_constrained = explainer_constrained.model_profile(type='partial')
+pdp_unconstrained = explainer_unconstrained.model_profile(type='partial')
+
+# Plot Comparison
+pdp_constrained.plot(pdp_unconstrained, variables=["BonusMalus"])
+
+# Plot All Features
+pdp_constrained.plot(pdp_unconstrained)
+
+# %%
+observation = df_test.iloc[[0]]
+
+explainer_lgbm = dx.Explainer(
+    cv_constrained.best_estimator_, 
+    df_train[predictors], 
+    y_train_t,
+    label="Constrained LGBM",
+    verbose=False
+)
+
+explainer_glm = dx.Explainer(
+    model_pipeline, 
+    df_train[predictors], 
+    y_train_t,
+    label="GLM",
+    verbose=False
+)
+
+print("Calculating SHAP values...")
+shap_lgbm = explainer_lgbm.predict_parts(observation, type="shap", B=25)
+shap_glm = explainer_glm.predict_parts(observation, type="shap", B=25)
+
+# Plot Comparison
+shap_lgbm.plot(shap_glm)
